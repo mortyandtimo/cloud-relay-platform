@@ -1,0 +1,2078 @@
+import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { NavLink, useLocation, useNavigate } from "react-router-dom";
+import { createDesktopApi } from "../../../packages/desktop-core/src/api";
+import type {
+  ControlActionOption,
+  ControlActionRequest,
+  ControlActionResponse,
+  ControlPanelSummary,
+  NodeSummary,
+  ServerMetrics,
+  TunnelSpec,
+  TunnelProbeResult,
+  UserSummary,
+} from "../../../packages/desktop-core/src/types";
+import { formatDate } from "../../../packages/desktop-core/src/utils";
+import {
+  buildDiagnosticsItems,
+  buildQuickCommand,
+  buildQuickCommandWindows,
+  defaultPublicPortForProtocol,
+  deriveCloudEntry,
+  evaluateRuleState,
+  normalizeProbePath,
+  protocolCapabilitySummary,
+  protocolEntryHint,
+  type CloudEntry,
+  type DiagnosticItem,
+  type LocalServiceDraft,
+  type PublishProtocol,
+  type PublishRuleForm,
+} from "./app-services/publisherModel";
+import { ControlResultBlock } from "./controlResultBlock";
+import { createTauriDesktopTransport, ensureRuntimeStarted, loadAgentTraffic, loadDesktopAppUsage, loadDesktopHostPaths, loadRuntimeStatus, openDesktopExternal, openRuntimeLog, stopRuntime, windowMinimize, windowRequestClose, windowStartDrag, windowToggleMaximize, type AgentTrafficSnapshot, type DesktopAppUsage, type RuntimeStatus, type LoginProfilesFile, type AppConfig, readLoginProfiles, saveLoginProfile, deleteLoginProfile, decryptLoginPassword, saveAppConfig, loadAppConfig, appExit, setAutoStart } from "./desktopHost";
+
+type DesktopWindowEnv = {
+  apiBaseUrl?: string;
+  publicEntryHost?: string;
+};
+
+declare global {
+  interface Window {
+    __DESKTOP_ENV__?: DesktopWindowEnv;
+  }
+}
+
+type TunnelEditForm = {
+  name: string;
+  targetHost: string;
+  targetPort: string;
+  publicPort: string;
+  domain: string;
+  probePath: string;
+  transportPolicy: string;
+};
+
+type RelayEndpointPreset = {
+  id: string;
+  label: string;
+  apiBaseUrl: string;
+  publicHost: string;
+  note: string;
+};
+
+type RouteMeta = {
+  path: string;
+  key: "dashboard" | "services" | "publish" | "diagnostics" | "settings";
+  label: string;
+  icon: string;
+};
+
+
+type DrawerState =
+  | { kind: "rule"; tunnelId: string }
+  | { kind: "create-rule" }
+  | { kind: "service"; serviceId: string | null }
+  | null;
+
+const runtimeDesktopEnv = typeof window !== "undefined" ? window.__DESKTOP_ENV__ || {} : {};
+const hasRuntimeAPIBaseURL = typeof window !== "undefined" && Boolean(window.__DESKTOP_ENV__) && Object.prototype.hasOwnProperty.call(window.__DESKTOP_ENV__, "apiBaseUrl");
+const desktopNodeId = (import.meta.env.VITE_DESKTOP_NODE_ID || "").trim();
+const defaultDesktopPublicHost = (() => {
+  const configured = (runtimeDesktopEnv.publicEntryHost || import.meta.env.VITE_PUBLIC_ENTRY_HOST || "").trim();
+  if (configured) return configured;
+  if (typeof window !== "undefined") {
+    const hostname = window.location.hostname.trim();
+    if (hostname) return hostname;
+  }
+  return "localhost";
+})();
+
+const savedRelayEndpoint = (() => {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem("desktop-publisher-relay-endpoint");
+    return raw ? (JSON.parse(raw) as { apiBaseUrl?: string; publicHost?: string }) : null;
+  } catch {
+    return null;
+  }
+})();
+
+const publisherRoutes: RouteMeta[] = [
+  { path: "/dashboard", key: "dashboard", label: "仪表盘", icon: "fas fa-tachometer-alt" },
+  { path: "/services", key: "services", label: "本地服务", icon: "fas fa-network-wired" },
+  { path: "/publish", key: "publish", label: "发布管理", icon: "fas fa-sitemap" },
+  { path: "/diagnostics", key: "diagnostics", label: "诊断中心", icon: "fas fa-bug" },
+  { path: "/settings", key: "settings", label: "设置", icon: "fas fa-cog" },
+];
+
+const protocolList: PublishProtocol[] = ["http", "https", "tcp", "udp", "socks5"];
+
+const initialLocalServiceForm = {
+  name: "",
+  targetHost: "127.0.0.1",
+  targetPort: "",
+  note: "",
+};
+
+const initialPublishRuleForm: PublishRuleForm = {
+  localServiceId: "",
+  protocol: "http",
+  publicPort: "",
+  domain: "",
+  probePath: "/",
+  transportPolicy: "relay_only",
+};
+
+const relayEndpointPresets: RelayEndpointPreset[] = [
+  {
+    id: "current-cloud",
+    label: "中转端 1",
+    apiBaseUrl: "http://localhost:7710",
+    publicHost: "localhost",
+    note: "请修改为您的服务器地址",
+  },
+  {
+    id: "custom",
+    label: "自定义",
+    apiBaseUrl: "",
+    publicHost: "",
+    note: "",
+  },
+];
+
+const emptyRuntimeStatus: RuntimeStatus = {
+  available: false,
+  running: false,
+  healthy: false,
+  pid: null,
+  startedAt: null,
+  nodeId: "",
+  nodeName: "",
+  apiBaseUrl: "",
+  relayTcpUrl: "",
+  relayUdpUrl: "",
+  executablePath: "",
+  workDir: "",
+  stdoutLogPath: "",
+  stderrLogPath: "",
+  lastError: "",
+};
+
+const emptyUsage: DesktopAppUsage = {
+  available: false,
+  cpuPercent: null,
+  memoryMb: null,
+  readBytes: null,
+  writeBytes: null,
+  sampledAt: Date.now(),
+};
+
+export default function App() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [bootstrapRequired, setBootstrapRequired] = useState<boolean | null>(hasRuntimeAPIBaseURL ? null : false);
+  const [currentUser, setCurrentUser] = useState<UserSummary | null>(null);
+  const [nodes, setNodes] = useState<NodeSummary[]>([]);
+  const [tunnels, setTunnels] = useState<TunnelSpec[]>([]);
+  const [serverMetrics, setServerMetrics] = useState<ServerMetrics | null>(null);
+  const [localServices, setLocalServices] = useState<LocalServiceDraft[]>([]);
+  const [localServiceForm, setLocalServiceForm] = useState(initialLocalServiceForm);
+  const [publishForm, setPublishForm] = useState<PublishRuleForm>(initialPublishRuleForm);
+  const [selectedRelayPresetId, setSelectedRelayPresetId] = useState(relayEndpointPresets[0].id);
+  const [apiDraft, setApiDraft] = useState(savedRelayEndpoint?.apiBaseUrl || relayEndpointPresets[0].apiBaseUrl);
+  const [cloudPublicHost, setCloudPublicHost] = useState(savedRelayEndpoint?.publicHost || relayEndpointPresets[0].publicHost || defaultDesktopPublicHost);
+  const [connectionReady, setConnectionReady] = useState(hasRuntimeAPIBaseURL ? Boolean(runtimeDesktopEnv.apiBaseUrl) : false);
+  const [connectionStatus, setConnectionStatus] = useState<"idle" | "checking" | "connected" | "failed">(hasRuntimeAPIBaseURL ? "connected" : "idle");
+  const [drawerState, setDrawerState] = useState<DrawerState>(null);
+  const [editForm, setEditForm] = useState<TunnelEditForm | null>(null);
+  const [probeResults, setProbeResults] = useState<Record<string, TunnelProbeResult>>({});
+  const [tunnelActionOptions, setTunnelActionOptions] = useState<ControlActionOption[]>([]);
+  const [tunnelControlPanel, setTunnelControlPanel] = useState<ControlPanelSummary | null>(null);
+  const [tunnelControlContextAt, setTunnelControlContextAt] = useState("");
+  const [controlNote, setControlNote] = useState("");
+  const [controlResult, setControlResult] = useState<ControlActionResponse | null>(null);
+  const [loginForm, setLoginForm] = useState({ email: "", password: "" });
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [toastState, setToastState] = useState<{ text: string; tone: "info" | "danger"; phase: "show" | "fade" | "gone" } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [syncIssue, setSyncIssue] = useState("");
+  const [busy, setBusy] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastRefreshAt, setLastRefreshAt] = useState("");
+  const [desktopHostPaths, setDesktopHostPaths] = useState({ configDir: "读取中...", logDir: "读取中...", available: false });
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus>(emptyRuntimeStatus);
+  const [appUsage, setAppUsage] = useState<DesktopAppUsage>(emptyUsage);
+  const [trafficRate, setTrafficRate] = useState({ downRate: 0, upRate: 0 });
+  const [agentTraffic, setAgentTraffic] = useState<AgentTrafficSnapshot | null>(null);
+  const [tunnelRates, setTunnelRates] = useState<Map<string, { downRate: number; upRate: number }>>(new Map());
+  const agentTrafficPrevRef = useRef<{ sampledAt: number; downTotal: number; upTotal: number; tunnels: Map<string, { downBytes: number; upBytes: number }> } | null>(null);
+  const refreshInFlightRef = useRef(false);
+  const appUsageSampleRef = useRef<DesktopAppUsage | null>(null);
+  const [loginProfiles, setLoginProfiles] = useState<LoginProfilesFile | null>(null);
+  const [savePassword, setSavePassword] = useState(false);
+  const [autoLogin, setAutoLogin] = useState(false);
+  const [appConfig, setAppConfig] = useState<AppConfig>({ closeAction: "ask", silentStart: false });
+  const [closeDialogOpen, setCloseDialogOpen] = useState(false);
+  const [profileListOpen, setProfileListOpen] = useState(false);
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<string | null>(null);
+
+
+  function clearToastTimers() {
+    if (toastTimerRef.current) { clearTimeout(toastTimerRef.current); toastTimerRef.current = null; }
+    if (fadeTimerRef.current) { clearTimeout(fadeTimerRef.current); fadeTimerRef.current = null; }
+  }
+
+  function toastAutoDismissMs(text: string) {
+    // 1.5s–3s based on character count: ~80ms per char, clamped
+    return Math.max(1500, Math.min(3000, 800 + text.length * 80));
+  }
+
+  function showToast(text: string, tone: "info" | "danger") {
+    clearToastTimers();
+    setToastState({ text, tone, phase: "show" });
+    const ms = toastAutoDismissMs(text);
+    toastTimerRef.current = setTimeout(() => {
+      setToastState((prev) => prev ? { ...prev, phase: "fade" } : null);
+      fadeTimerRef.current = setTimeout(() => {
+        setToastState(null);
+        fadeTimerRef.current = null;
+      }, 500);
+      toastTimerRef.current = null;
+    }, ms);
+  }
+
+  function handleToastMouseEnter() {
+    clearToastTimers();
+    setToastState((prev) => prev ? { ...prev, phase: "show" } : null);
+  }
+
+  function handleToastMouseLeave() {
+    if (!toastState || toastState.phase === "gone") return;
+    clearToastTimers();
+    const ms = toastAutoDismissMs(toastState.text);
+    toastTimerRef.current = setTimeout(() => {
+      setToastState((prev) => prev ? { ...prev, phase: "fade" } : null);
+      fadeTimerRef.current = setTimeout(() => {
+        setToastState(null);
+        fadeTimerRef.current = null;
+      }, 500);
+      toastTimerRef.current = null;
+    }, ms);
+  }
+
+  // Bridge: whenever error or message changes, show a toast
+  useEffect(() => {
+    if (error) showToast(error, "danger");
+  }, [error]);
+  useEffect(() => {
+    if (message) showToast(message, "info");
+  }, [message]);
+
+  // Cleanup toast timers on unmount
+  useEffect(() => () => clearToastTimers(), []);
+
+  // Load login profiles and app config on mount; attempt auto-login
+  const autoLoginAttemptedRef = useRef(false);
+  useEffect(() => {
+    if (autoLoginAttemptedRef.current) return;
+    autoLoginAttemptedRef.current = true;
+    void (async () => {
+      const [profiles, config] = await Promise.all([
+        readLoginProfiles(),
+        loadAppConfig(),
+      ]);
+      if (profiles) setLoginProfiles(profiles);
+      if (config) setAppConfig({ closeAction: config.closeAction || "ask", silentStart: config.silentStart || false, autoStart: config.autoStart || false });
+      // Sync auto-start registry with saved config
+      if (config?.autoStart && desktopTransport) {
+        try { await setAutoStart(true); } catch { /* ignore */ }
+      }
+      // Window bounds are restored by Rust setup before first paint
+      // Pre-fill last used email and check if it has a saved password
+      if (profiles?.profiles.length) {
+        const lastEmail = profiles.lastUsedEmail || profiles.profiles[0].email;
+        const lastProfile = profiles.profiles.find((p) => p.email === lastEmail);
+        setLoginForm((prev) => ({ ...prev, email: lastEmail }));
+        if (desktopTransport && lastProfile) {
+          try {
+            const pw = await decryptLoginPassword(lastEmail);
+            if (pw) {
+              setLoginForm((prev) => ({ ...prev, password: pw }));
+              setSavePassword(true);
+              setAutoLogin(lastProfile.autoLogin);
+            } else {
+              setSavePassword(false);
+              setAutoLogin(false);
+            }
+          } catch {
+            setSavePassword(false);
+            setAutoLogin(false);
+          }
+        }
+      }
+      // Auto-login at mount: only if we already have an API base URL (e.g. from runtime env)
+      // If not, it will be retried when connection becomes ready (see effect below)
+    })();
+  }, []);
+
+  const effectiveApiBaseUrl = hasRuntimeAPIBaseURL ? (runtimeDesktopEnv.apiBaseUrl || "").trim() : connectionReady ? apiDraft.replace(/\/$/, "") : "";
+  const desktopTransport = useMemo(() => createTauriDesktopTransport(), []);
+  const desktopApi = useMemo(() => createDesktopApi(effectiveApiBaseUrl, desktopTransport || undefined), [effectiveApiBaseUrl, desktopTransport]);
+
+  // Auto-login when connection becomes ready (user selects relay)
+  const autoLoginOnConnectRef = useRef(false);
+  useEffect(() => {
+    if (autoLoginOnConnectRef.current) return;
+    if (!connectionReady || !effectiveApiBaseUrl || currentUser) return;
+    const autoProfile = loginProfiles?.profiles.find((p) => p.autoLogin);
+    if (!autoProfile) return;
+    autoLoginOnConnectRef.current = true;
+    void (async () => {
+      try {
+        const password = await decryptLoginPassword(autoProfile.email);
+        const auth = await desktopApi.login(autoProfile.email, password);
+        setCurrentUser(auth.user);
+        if (!runtimeReady && effectiveApiBaseUrl) {
+          await startEmbeddedRuntime(effectiveApiBaseUrl, false);
+        }
+        await loadSnapshot();
+        setLoginForm({ email: autoProfile.email, password });
+        setSavePassword(true);
+        setAutoLogin(true);
+      } catch { /* auto-login failed */ }
+    })();
+  }, [connectionReady, effectiveApiBaseUrl]);
+
+  const runtimeNodeId = runtimeStatus.nodeId.trim();
+  const runtimeReady = runtimeStatus.available && runtimeStatus.running && runtimeStatus.healthy;
+  const runtimeRelayReady = runtimeReady && Boolean(runtimeStatus.relayTcpUrl);
+
+  useEffect(() => {
+    if (location.pathname === "/") {
+      navigate("/dashboard", { replace: true });
+      return;
+    }
+    if (!publisherRoutes.some((route) => route.path === location.pathname)) {
+      navigate("/dashboard", { replace: true });
+    }
+  }, [location.pathname, navigate]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const stored = window.localStorage.getItem("desktop-publisher-local-services");
+    if (!stored) return;
+    try {
+      const parsed = JSON.parse(stored) as LocalServiceDraft[];
+      if (Array.isArray(parsed)) {
+        setLocalServices(parsed);
+      }
+    } catch {
+      setLocalServices([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem("desktop-publisher-local-services", JSON.stringify(localServices));
+  }, [localServices]);
+
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadRuntime() {
+      const payload = await loadRuntimeStatus();
+      if (!cancelled) {
+        setRuntimeStatus(payload);
+      }
+    }
+    void loadRuntime();
+    const timer = window.setInterval(() => {
+      void loadRuntime();
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadPaths() {
+      const payload = await loadDesktopHostPaths();
+      if (!cancelled) {
+        setDesktopHostPaths(payload);
+      }
+    }
+    void loadPaths();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function pollUsage() {
+      const payload = await loadDesktopAppUsage();
+      if (cancelled) return;
+      appUsageSampleRef.current = payload;
+      setAppUsage(payload);
+    }
+
+    void pollUsage();
+    const timer = window.setInterval(() => {
+      void pollUsage();
+    }, 2000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function pollTraffic() {
+      const snapshot = await loadAgentTraffic();
+      if (cancelled || !snapshot) return;
+
+      const now = Date.now();
+      const prev = agentTrafficPrevRef.current;
+
+      // Always update traffic snapshot for total bytes
+      setAgentTraffic(snapshot);
+
+      // Calculate per-tunnel rates
+      if (prev && now > prev.sampledAt) {
+        const seconds = (now - prev.sampledAt) / 1000;
+        if (seconds > 0) {
+          const newRates = new Map<string, { downRate: number; upRate: number }>();
+          for (const t of snapshot.tunnels) {
+            const prevT = prev.tunnels.get(t.tunnelId);
+            newRates.set(t.tunnelId, {
+              downRate: prevT ? Math.max(0, t.downBytes - prevT.downBytes) / seconds : 0,
+              upRate: prevT ? Math.max(0, t.upBytes - prevT.upBytes) / seconds : 0,
+            });
+          }
+          setTunnelRates(newRates);
+
+          // Total rate
+          const downRate = Math.max(0, snapshot.downTotal - prev.downTotal) / seconds;
+          const upRate = Math.max(0, snapshot.upTotal - prev.upTotal) / seconds;
+          setTrafficRate({ downRate, upRate });
+        }
+      }
+
+      // Store current snapshot for next delta
+      const tunnelMap = new Map<string, { downBytes: number; upBytes: number }>();
+      for (const t of snapshot.tunnels) {
+        tunnelMap.set(t.tunnelId, { downBytes: t.downBytes, upBytes: t.upBytes });
+      }
+      agentTrafficPrevRef.current = { sampledAt: now, downTotal: snapshot.downTotal, upTotal: snapshot.upTotal, tunnels: tunnelMap };
+    }
+
+    void pollTraffic();
+    const timer = window.setInterval(() => {
+      void pollTraffic();
+    }, 500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  async function loadSnapshot() {
+    const [payload, metrics] = await Promise.all([
+      desktopApi.loadDesktopData(),
+      currentUser?.role === "admin" ? desktopApi.loadServerMetrics().catch(() => null) : Promise.resolve(null),
+    ]);
+    setNodes(payload.nodes);
+    setTunnels(payload.tunnels);
+    setServerMetrics(metrics);
+    setLastRefreshAt(new Date().toISOString());
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function init() {
+      if (!connectionReady) return;
+      try {
+        const status = await desktopApi.loadBootstrapStatus();
+        if (cancelled) return;
+        setBootstrapRequired(status.required);
+        if (status.required) {
+          setError("仍需先完成初始化配置，请通过管理面完成。");
+          return;
+        }
+        try {
+          const me = await desktopApi.loadCurrentUser();
+          if (cancelled) return;
+          setCurrentUser(me.user);
+          await loadSnapshot();
+          if (cancelled) return;
+          setError("");
+        } catch (authError) {
+          const detail = authError instanceof Error ? authError.message : "登录已失效，请重新登录。";
+          if (!cancelled && /登录已失效|401/.test(detail)) {
+            setCurrentUser(null);
+            setNodes([]);
+            setTunnels([]);
+            setServerMetrics(null);
+            setError("");
+            return;
+          }
+          throw authError;
+        }
+      } catch (initError) {
+        if (!cancelled) {
+          setError(initError instanceof Error ? initError.message : "初始化失败");
+        }
+      }
+    }
+
+    void init();
+    return () => {
+      cancelled = true;
+    };
+  }, [connectionReady, desktopApi]);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    const timer = window.setInterval(() => {
+      void refreshPublisherData(false, "auto");
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [currentUser]);
+
+  const currentDevice = useMemo(() => {
+    if (runtimeNodeId) {
+      return nodes.find((node) => node.nodeId === runtimeNodeId) ?? null;
+    }
+    if (desktopNodeId) {
+      return nodes.find((node) => node.nodeId === desktopNodeId) ?? null;
+    }
+    const localManaged = nodes.filter((node) => node.instanceManaged && node.nodeRole === "local");
+    if (localManaged.length === 1) return localManaged[0];
+    return localManaged[0] ?? nodes[0] ?? null;
+  }, [nodes, runtimeNodeId]);
+
+  const runtimeBoundDevice = useMemo(() => {
+    if (runtimeNodeId) {
+      return nodes.find((node) => node.nodeId === runtimeNodeId) ?? null;
+    }
+    if (desktopNodeId) {
+      return nodes.find((node) => node.nodeId === desktopNodeId) ?? null;
+    }
+    return null;
+  }, [nodes, runtimeNodeId]);
+
+  const publishableTunnels = useMemo(() => {
+    if (!runtimeBoundDevice) return [];
+    return tunnels.filter((tunnel) => tunnel.nodeId === runtimeBoundDevice.nodeId);
+  }, [runtimeBoundDevice, tunnels]);
+
+  const diagnosticsItems = useMemo(() => buildDiagnosticsItems(publishableTunnels), [publishableTunnels]);
+  const activeRulesCount = useMemo(() => publishableTunnels.filter((item) => item.status === "active").length, [publishableTunnels]);
+  const attentionCount = useMemo(() => diagnosticsItems.filter((item) => item.tone === "danger").length, [diagnosticsItems]);
+  const currentRoute = useMemo(() => findRouteMeta(location.pathname), [location.pathname]);
+  const cloudEndpointLabel = effectiveApiBaseUrl || apiDraft.replace(/\/$/, "");
+  const cloudEndpointDisplayName = connectionReady ? relayEndpointPresets.find((p) => p.apiBaseUrl.replace(/\/$/, "") === cloudEndpointLabel)?.label || "云端" : "未连接";
+  const runtimeBindingIssue = useMemo(() => {
+    if (!runtimeRelayReady) {
+      return runtimeStatus.lastError || "本地发布运行时未就绪，请先完成云端连接并确认 runtime 已启动。";
+    }
+    if (!runtimeStatus.nodeId.trim()) {
+      return "当前 runtime 还没有稳定 nodeId，暂时不能创建或修改发布规则。";
+    }
+    if (!runtimeBoundDevice) {
+      return `等待当前发布器节点注册并上线（runtime nodeId: ${runtimeStatus.nodeId}）。`;
+    }
+    if (runtimeBoundDevice.status !== "online") {
+      return `当前发布器节点 ${runtimeBoundDevice.nodeName} (${runtimeBoundDevice.nodeId}) 还未在线，暂时不能创建或修改发布规则。`;
+    }
+    return "";
+  }, [runtimeBoundDevice, runtimeRelayReady, runtimeStatus.lastError, runtimeStatus.nodeId]);
+
+
+  const globalNextStep = useMemo(() => {
+    if (!currentUser) return "先登录并绑定当前设备。";
+    if (runtimeBindingIssue) return runtimeBindingIssue;
+    if (localServices.length === 0) return "先录入至少一个本地服务。";
+    if (publishableTunnels.length === 0) return "下一步为一个本地服务新建发布规则。";
+    const firstDanger = diagnosticsItems.find((item) => item.tone === "danger");
+    if (firstDanger) return firstDanger.nextStep;
+    return "所有规则运行正常。";
+  }, [currentUser, diagnosticsItems, localServices.length, publishableTunnels.length, runtimeBindingIssue]);
+
+  const dashboardActionLabel = useMemo(() => {
+    if (localServices.length === 0) return "添加服务";
+    if (publishableTunnels.length === 0) return "新建规则";
+    if (diagnosticsItems.length > 0) return "查看诊断";
+    return "查看设置";
+  }, [diagnosticsItems.length, localServices.length, publishableTunnels.length]);
+
+  const userInitial = useMemo(() => {
+    const source = (currentUser?.displayName || currentUser?.email || "C").trim();
+    return Array.from(source)[0]?.toUpperCase() || "C";
+  }, [currentUser]);
+
+  const localTrafficTotals = useMemo(() => {
+    if (!agentTraffic) return { downTotal: 0, upTotal: 0 };
+    return { downTotal: agentTraffic.downTotal, upTotal: agentTraffic.upTotal };
+  }, [agentTraffic]);
+
+  const localTrafficByTunnel = useMemo(() => {
+    const map = new Map<string, { downBytes: number; upBytes: number }>();
+    if (agentTraffic) {
+      for (const entry of agentTraffic.tunnels) {
+        map.set(entry.tunnelId, { downBytes: entry.downBytes, upBytes: entry.upBytes });
+      }
+    }
+    return map;
+  }, [agentTraffic]);
+
+
+
+  const effectiveTrafficRate = useMemo(() => {
+    if (publishableTunnels.length === 0) {
+      return { downRate: 0, upRate: 0 };
+    }
+    return trafficRate;
+  }, [publishableTunnels.length, trafficRate]);
+  const effectiveTrafficTotal = useMemo(() => {
+    if (publishableTunnels.length === 0) {
+      return 0;
+    }
+    return localTrafficTotals.downTotal + localTrafficTotals.upTotal;
+  }, [publishableTunnels.length, localTrafficTotals.downTotal, localTrafficTotals.upTotal]);
+  const downRateLabel = useMemo(() => formatRate(effectiveTrafficRate.downRate), [effectiveTrafficRate.downRate]);
+  const upRateLabel = useMemo(() => formatRate(effectiveTrafficRate.upRate), [effectiveTrafficRate.upRate]);
+  const totalTrafficLabel = useMemo(() => formatBytesTotal(effectiveTrafficTotal), [effectiveTrafficTotal]);
+  const currentRouteLabel = useMemo(() => `${currentRoute.label} · ${currentDevice?.nodeName || "当前设备未绑定"}`, [currentDevice, currentRoute.label]);
+
+  const drawerTunnel = useMemo(() => {
+    if (!drawerState || drawerState.kind !== "rule") return null;
+    return publishableTunnels.find((item) => item.id === drawerState.tunnelId) ?? null;
+  }, [drawerState, publishableTunnels]);
+  const drawerTunnelTrafficTotals = useMemo(() => {
+    if (!drawerTunnel) return { downTotal: 0, upTotal: 0 };
+    const entry = localTrafficByTunnel.get(drawerTunnel.id);
+    if (entry) return { downTotal: entry.downBytes, upTotal: entry.upBytes };
+    return { downTotal: 0, upTotal: 0 };
+  }, [drawerTunnel, localTrafficByTunnel]);
+
+  const drawerRuleState = drawerTunnel ? evaluateRuleState(drawerTunnel) : null;
+  const drawerCloudEntry = drawerTunnel ? deriveCloudEntry(drawerTunnel, cloudPublicHost) : null;
+
+  useEffect(() => {
+    if (!publishForm.localServiceId && localServices[0]) {
+      setPublishForm((current) => ({ ...current, localServiceId: localServices[0].id }));
+    }
+  }, [localServices, publishForm.localServiceId]);
+
+  useEffect(() => {
+    if (!publishForm.publicPort) {
+      setPublishForm((current) => ({
+        ...current,
+        publicPort: String(defaultPublicPortForProtocol(current.protocol, publishableTunnels.length)),
+      }));
+    }
+  }, [publishForm.publicPort, publishableTunnels.length]);
+
+  useEffect(() => {
+    if (!drawerTunnel) {
+      setEditForm(null);
+      setTunnelActionOptions([]);
+      setTunnelControlPanel(null);
+      return;
+    }
+    setEditForm({
+      name: drawerTunnel.name,
+      targetHost: drawerTunnel.targetHost || "",
+      targetPort: String(drawerTunnel.targetPort || ""),
+      publicPort: String(drawerTunnel.publicPort || ""),
+      domain: drawerTunnel.domain || "",
+      probePath: drawerTunnel.probePath || "/",
+      transportPolicy: drawerTunnel.transportPolicy || "relay_only",
+    });
+  }, [drawerTunnel]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadRuleExecution() {
+      if (!drawerTunnel || !currentUser || drawerState?.kind !== "rule") return;
+      try {
+        const [options, panel] = await Promise.all([
+          desktopApi.loadTunnelControlActionOptions(drawerTunnel.id, "node_console"),
+          desktopApi.loadTunnelControlPanel(drawerTunnel.id, "node_console"),
+        ]);
+        if (cancelled) return;
+        setTunnelActionOptions(options.items.filter((item) => item.actionKind === "pause_tunnel" || item.actionKind === "resume_tunnel"));
+        setTunnelControlPanel(panel);
+        setTunnelControlContextAt(panel.contextVersion || options.contextVersion || options.items[0]?.contextVersion || "");
+      } catch (controlError) {
+        if (cancelled) return;
+        const detail = controlError instanceof Error ? controlError.message : "读取发布规则执行摘要失败";
+        setTunnelActionOptions([]);
+        if (/404|page not found/i.test(detail)) {
+          setTunnelControlPanel({
+            targetKind: "tunnel",
+            targetId: drawerTunnel.id,
+            sourceSurface: "node_console",
+            headline: "当前环境未提供规则动作摘要",
+            summary: "已保留发布规则展示，不再把缺失的控制摘要接口当成全局错误反复弹出。",
+            readinessState: "partial",
+            checks: [],
+            nextStep: "继续使用发布、访问验证和诊断主路径；如需暂停/恢复，再补服务端动作摘要接口。",
+            executionMode: "real",
+          });
+          setError("");
+        } else {
+          setTunnelControlPanel(null);
+          setError(detail);
+        }
+      }
+    }
+
+    void loadRuleExecution();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser, desktopApi, drawerState, drawerTunnel]);
+
+  async function startEmbeddedRuntime(apiBaseUrlValue: string, showSuccessMessage: boolean) {
+    const normalizedApi = apiBaseUrlValue.replace(/\/$/, "");
+    const existingNodeName = runtimeStatus.nodeName.trim();
+    const fallbackNodeName = typeof window !== "undefined" ? window.navigator.userAgent.includes("Windows") ? "windows-publisher" : "desktop-publisher" : "desktop-publisher";
+    const requestedNodeName = existingNodeName || fallbackNodeName;
+    const nextStatus = await ensureRuntimeStarted({
+      apiBaseUrl: normalizedApi,
+      nodeId: runtimeStatus.nodeId,
+      nodeName: requestedNodeName,
+    });
+    setRuntimeStatus(nextStatus);
+    if (!nextStatus.healthy) {
+      throw new Error(nextStatus.lastError || "本地发布运行时未就绪");
+    }
+    if (showSuccessMessage) {
+      setMessage(`云中转端连接成功，本地发布运行时已启动（node: ${nextStatus.nodeId}）。`);
+    }
+  }
+
+  async function validateCloudConnection() {
+    setBusy("connect-cloud");
+    setError("");
+    setMessage("");
+    setConnectionStatus("checking");
+    try {
+      const normalizedApi = apiDraft.replace(/\/$/, "");
+      const response = await (desktopTransport
+        ? desktopTransport(normalizedApi + "/api/auth/bootstrap-status", { headers: { Accept: "application/json" } })
+        : fetch(normalizedApi + "/api/auth/bootstrap-status", { headers: { Accept: "application/json" } }));
+      if (!response.ok) {
+        throw new Error("云中转端不可达");
+      }
+      await startEmbeddedRuntime(normalizedApi, false);
+      window.localStorage.setItem(
+        "desktop-publisher-relay-endpoint",
+        JSON.stringify({ apiBaseUrl: normalizedApi, publicHost: cloudPublicHost.trim() }),
+      );
+      setBootstrapRequired(null);
+      setConnectionReady(true);
+      setConnectionStatus("connected");
+      setMessage("云中转端连接成功，本地发布运行时已启动。下一步登录并绑定当前设备。");
+    } catch (connectionError) {
+      setConnectionReady(false);
+      setConnectionStatus("failed");
+      setError(connectionError instanceof Error ? connectionError.message : "连接云中转端失败");
+    } finally {
+      setBusy("");
+    }
+  }
+  async function handleLogin(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy("login");
+    setError("");
+    setMessage("");
+    try {
+      const auth = await desktopApi.login(loginForm.email, loginForm.password);
+      setCurrentUser(auth.user);
+      // Always save login profile so email appears in history
+      if (desktopTransport) {
+        try {
+          const pw = savePassword ? loginForm.password : "";
+          await saveLoginProfile(loginForm.email, pw, savePassword && autoLogin);
+          const updated = await readLoginProfiles();
+          if (updated) setLoginProfiles(updated);
+        } catch { /* ignore save errors */ }
+      }
+      if (!runtimeReady && effectiveApiBaseUrl) {
+        await startEmbeddedRuntime(effectiveApiBaseUrl, false);
+      }
+      await loadSnapshot();
+      setMessage("已接入云端，隧道同步就绪。可开始管理本地服务与发布规则。");
+    } catch (loginError) {
+      setError(loginError instanceof Error ? loginError.message : "登录失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function handleLogout() {
+    setBusy("logout");
+    setError("");
+    setMessage("");
+    try {
+      await desktopApi.logout();
+      setCurrentUser(null);
+      setNodes([]);
+      setTunnels([]);
+      setServerMetrics(null);
+      setDrawerState(null);
+      setTunnelActionOptions([]);
+      setTunnelControlPanel(null);
+      setControlResult(null);
+      setControlNote("");
+      setLastRefreshAt("");
+      setSyncIssue("");
+      setMessage("已退出登录。");
+    } catch (logoutError) {
+      setError(logoutError instanceof Error ? logoutError.message : "退出失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function refreshPublisherData(showNotice: boolean, source: "manual" | "auto") {
+    if (!currentUser || refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    setRefreshing(true);
+    if (showNotice) {
+      setError("");
+      setMessage("");
+    }
+    try {
+      await loadSnapshot();
+      setSyncIssue("");
+      if (showNotice) {
+        setMessage("当前机器的发布规则、验证结果和运行状态已刷新。");
+      }
+    } catch (refreshError) {
+      const detail = refreshError instanceof Error ? refreshError.message : "刷新失败";
+      if (source === "manual") {
+        setError("手动刷新失败，已保留当前发布数据。 " + detail);
+      } else {
+        setSyncIssue(detail);
+      }
+    } finally {
+      refreshInFlightRef.current = false;
+      setRefreshing(false);
+    }
+  }
+
+  function openAddServiceDrawer(serviceId: string | null = null) {
+    const service = serviceId ? localServices.find((item) => item.id === serviceId) : null;
+    setLocalServiceForm(
+      service
+        ? {
+            name: service.name,
+            targetHost: service.targetHost,
+            targetPort: service.targetPort,
+            note: service.note,
+          }
+        : initialLocalServiceForm,
+    );
+    setDrawerState({ kind: "service", serviceId });
+  }
+
+  function closeDrawer() {
+    setDrawerState(null);
+    setEditForm(null);
+    setControlNote("");
+    setControlResult(null);
+  }
+
+  function saveLocalService(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const host = localServiceForm.targetHost.trim();
+    const port = Number(localServiceForm.targetPort);
+    if (!host || port <= 0) {
+      setError("本地服务需要有效的 targetHost 和 targetPort。");
+      return;
+    }
+    const editingId = drawerState?.kind === "service" ? drawerState.serviceId : null;
+    const nextItem: LocalServiceDraft = {
+      id: editingId || "local-service-" + Date.now(),
+      name: localServiceForm.name.trim() || `${host}:${port}`,
+      targetHost: host,
+      targetPort: String(port),
+      note: localServiceForm.note.trim(),
+      detectedStatus: "unverified",
+      lastCheckedAt: new Date().toISOString(),
+    };
+    setLocalServices((current) => {
+      if (!editingId) return [nextItem, ...current];
+      return current.map((item) => (item.id === editingId ? nextItem : item));
+    });
+    setPublishForm((current) => ({ ...current, localServiceId: nextItem.id || current.localServiceId }));
+    setMessage(editingId ? "本地服务已更新。" : "本地服务已加入清单。下一步去发布管理创建云端绑定。");
+    setError("");
+    closeDrawer();
+  }
+
+  function deleteLocalService(id: string) {
+    setLocalServices((current) => current.filter((item) => item.id !== id));
+    setMessage("本地服务已移除。");
+    setError("");
+  }
+
+  function openCreateRuleDrawer() {
+    if (runtimeBindingIssue) {
+      setError(runtimeBindingIssue);
+      return;
+    }
+    setPublishForm((current) => ({
+      ...current,
+      localServiceId: current.localServiceId || localServices[0]?.id || "",
+      publicPort: current.publicPort || String(defaultPublicPortForProtocol(current.protocol, publishableTunnels.length)),
+    }));
+    setDrawerState({ kind: "create-rule" });
+  }
+
+  async function createPublishRule(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (runtimeBindingIssue) {
+      setError(runtimeBindingIssue);
+      return;
+    }
+    if (!runtimeBoundDevice) {
+      setError("当前还没有绑定到本机 runtime 对应的设备节点。");
+      return;
+    }
+    const service = localServices.find((item) => item.id === publishForm.localServiceId) || localServices[0];
+    if (!service) {
+      setError("请先在本地服务页录入至少一个本地服务。");
+      return;
+    }
+    if (!publishForm.publicPort || Number(publishForm.publicPort) <= 0) {
+      setError("请填写有效的云端端口。");
+      return;
+    }
+    if (publishForm.protocol === "https" && !publishForm.domain.trim()) {
+      setError("HTTPS 发布规则必须填写 domain。");
+      return;
+    }
+    setBusy("create-rule");
+    setError("");
+    setMessage("");
+    try {
+      await desktopApi.requestJSON<TunnelSpec>("/api/tunnels", {
+        method: "POST",
+        body: JSON.stringify({
+          nodeId: runtimeBoundDevice.nodeId,
+          name: `${service.name} ${publishForm.protocol.toUpperCase()}`,
+          type: publishForm.protocol,
+          transportPolicy: publishForm.transportPolicy,
+          targetHost: publishForm.protocol === "socks5" ? "socks5" : service.targetHost,
+          targetPort: publishForm.protocol === "socks5" ? 1080 : Number(service.targetPort),
+          publicPort: Number(publishForm.publicPort),
+          domain: publishForm.protocol === "https" ? publishForm.domain.trim() : undefined,
+          tlsMode: publishForm.protocol === "https" ? "edge_terminate" : undefined,
+          probePath: publishForm.protocol === "http" || publishForm.protocol === "https" ? normalizeProbePath(publishForm.probePath) : undefined,
+          status: "active",
+        }),
+      });
+      await refreshPublisherData(false, "manual");
+      setMessage(`发布规则已创建，并强制绑定到当前 runtime 节点 ${runtimeBoundDevice.nodeName} (${runtimeBoundDevice.nodeId})。`);
+      closeDrawer();
+      navigate("/publish");
+    } catch (createError) {
+      setError(createError instanceof Error ? createError.message : "创建发布规则失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function handleTunnelSave(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!drawerTunnel || !runtimeBoundDevice || !editForm) return;
+    if (runtimeBindingIssue) {
+      setError(runtimeBindingIssue);
+      return;
+    }
+    if (drawerTunnel.type === "https" && !editForm.domain.trim()) {
+      setError("HTTPS 发布规则必须保留 domain。");
+      return;
+    }
+    setBusy("save-rule");
+    setError("");
+    setMessage("");
+    try {
+      await desktopApi.updateTunnel(drawerTunnel.id, {
+        id: drawerTunnel.id,
+        nodeId: runtimeBoundDevice.nodeId,
+        name: editForm.name.trim(),
+        type: drawerTunnel.type,
+        status: drawerTunnel.status,
+        targetHost: editForm.targetHost.trim(),
+        targetPort: Number(editForm.targetPort),
+        publicPort: Number(editForm.publicPort),
+        domain: drawerTunnel.type === "http" || drawerTunnel.type === "https" ? editForm.domain.trim() : "",
+        probePath: drawerTunnel.type === "http" || drawerTunnel.type === "https" ? normalizeProbePath(editForm.probePath) : "",
+        transportPolicy: editForm.transportPolicy,
+        tlsMode: drawerTunnel.tlsMode || "",
+      });
+      await refreshPublisherData(false, "manual");
+      setMessage(`发布规则已更新，并保持绑定到当前 runtime 节点 ${runtimeBoundDevice.nodeName} (${runtimeBoundDevice.nodeId})。`);
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : "保存发布规则失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function deletePublishRule(tunnel: TunnelSpec) {
+    if (!window.confirm(`确认删除发布规则“${tunnel.name}”？`)) return;
+    setBusy("delete-rule");
+    setError("");
+    setMessage("");
+    try {
+      await desktopApi.deleteTunnel(tunnel.id);
+      await refreshPublisherData(false, "manual");
+      setMessage("发布规则已删除。");
+      if (drawerState?.kind === "rule" && drawerState.tunnelId === tunnel.id) {
+        closeDrawer();
+      }
+    } catch (deleteError) {
+      setError(deleteError instanceof Error ? deleteError.message : "删除发布规则失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function runTunnelProbe(tunnel: TunnelSpec) {
+    const busyKey = tunnel.id + ":probe";
+    setBusy(busyKey);
+    setError("");
+    setMessage("");
+    try {
+      const result = await desktopApi.probeTunnel(tunnel.id);
+      setProbeResults((current) => ({ ...current, [tunnel.id]: result }));
+      setMessage(result.success ? "访问验证完成：当前云端入口可访问。" : "访问验证完成：当前云端入口不可访问。");
+      await refreshPublisherData(false, "manual");
+    } catch (probeError) {
+      setError(probeError instanceof Error ? probeError.message : "访问验证失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+
+  async function executeQuickToggle(tunnel: TunnelSpec) {
+    const desiredAction: ControlActionRequest["actionKind"] = tunnel.status === "active" ? "pause_tunnel" : "resume_tunnel";
+    setBusy("toggle-rule");
+    setError("");
+    setMessage("");
+    try {
+      const options = await desktopApi.loadTunnelControlActionOptions(tunnel.id, "node_console");
+      const option = options.items.find((item) => item.actionKind === desiredAction);
+      if (!option?.available) {
+        throw new Error(option?.message || "当前动作不可用");
+      }
+      const result = await desktopApi.controlAction({
+        actionKind: desiredAction,
+        targetKind: "tunnel",
+        targetId: tunnel.id,
+        sourceSurface: "node_console",
+        dryRun: false,
+        note: controlNote.trim(),
+        requestedAt: option.contextVersion || options.contextVersion,
+      });
+      setControlResult(result);
+      setMessage(result.humanMessage);
+      await refreshPublisherData(false, "manual");
+    } catch (toggleError) {
+      setError(toggleError instanceof Error ? toggleError.message : "规则状态切换失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function runRuleAction(actionKind: ControlActionRequest["actionKind"], tunnel: TunnelSpec) {
+    setBusy("control-action");
+    setError("");
+    setMessage("");
+    try {
+      const result = await desktopApi.controlAction({
+        actionKind,
+        targetKind: "tunnel",
+        targetId: tunnel.id,
+        sourceSurface: "node_console",
+        dryRun: false,
+        note: controlNote.trim(),
+        requestedAt: tunnelControlPanel?.contextVersion || tunnelActionOptions[0]?.contextVersion || tunnelControlContextAt || undefined,
+      });
+      setControlResult(result);
+      setMessage(result.humanMessage);
+      await refreshPublisherData(false, "manual");
+    } catch (controlError) {
+      setError(controlError instanceof Error ? controlError.message : "发布规则动作失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function copyToClipboard(value: string, label: string) {
+    try {
+      if (!navigator?.clipboard?.writeText) {
+        throw new Error("clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(value);
+      setMessage(label + " 已复制到剪贴板。");
+      setError("");
+    } catch (copyError) {
+      setError(copyError instanceof Error ? copyError.message : "复制失败");
+    }
+  }
+
+  async function openExternal(url: string, label: string) {
+    try {
+      if (desktopTransport) {
+        await openDesktopExternal(url);
+      } else {
+        const opened = window.open(url, "_blank", "noopener,noreferrer");
+        if (!opened) {
+          throw new Error("窗口被拦截，请允许当前桌面页打开新窗口。");
+        }
+      }
+      setMessage(label + " 已在系统默认浏览器打开。");
+      setError("");
+    } catch (openError) {
+      setError(openError instanceof Error ? openError.message : "打开失败");
+    }
+  }
+
+  function handleDashboardAction() {
+    if (localServices.length === 0) {
+      openAddServiceDrawer(null);
+      return;
+    }
+    if (publishableTunnels.length === 0) {
+      openCreateRuleDrawer();
+      return;
+    }
+    if (diagnosticsItems.length > 0) {
+      navigate("/diagnostics");
+      return;
+    }
+    navigate("/settings");
+  }
+
+  function handleWindowDrag(event: React.MouseEvent<HTMLDivElement>) {
+    const target = event.target as HTMLElement;
+    if (target.closest(".window-controls")) return;
+    if (desktopTransport) {
+      void windowStartDrag();
+    }
+  }
+
+  function handleWindowToggleMaximize() {
+    if (desktopTransport) {
+      void windowToggleMaximize();
+    }
+  }
+
+  function handleWindowMinimize() {
+    if (desktopTransport) {
+      void windowMinimize();
+    }
+  }
+
+  function handleWindowClose() {
+    if (appConfig.closeAction === "ask") {
+      setCloseDialogOpen(true);
+    } else if (appConfig.closeAction === "tray") {
+      void windowRequestClose();
+    } else {
+      void appExit(); // Rust app_exit saves bounds with DPI correction
+    }
+  }
+
+  async function handleCloseDialogChoice(action: "tray" | "exit", dontAskAgain: boolean) {
+    setCloseDialogOpen(false);
+    if (dontAskAgain) {
+      const newConfig = { ...appConfig, closeAction: action === "tray" ? "tray" as const : "exit" as const };
+      setAppConfig(newConfig);
+      try { await saveAppConfig(newConfig); } catch { /* ignore */ }
+    }
+    if (action === "exit") {
+      void appExit(); // Rust app_exit saves bounds with DPI correction
+    } else {
+      void windowRequestClose(); // hide_to_tray saves bounds with DPI correction
+    }
+  }
+
+  function renderDrawer(): ReactNode {
+    if (!drawerState) return null;
+    if (drawerState.kind === "service") {
+      return (
+        <div className="drawer-overlay" onClick={(event) => event.target === event.currentTarget && closeDrawer()}>
+          <div className="drawer drawer-wide">
+            <div className="drawer-header">
+              <span className="drawer-title">{drawerState.serviceId ? "编辑本地服务" : "添加本地服务"}</span>
+              <button className="drawer-close" type="button" onClick={closeDrawer}><i className="fas fa-times" /></button>
+            </div>
+            <div className="drawer-body">
+            <form className="drawer-form" onSubmit={saveLocalService}>
+              <label>
+                <span>服务名称</span>
+                <input value={localServiceForm.name} onChange={(event) => setLocalServiceForm((current) => ({ ...current, name: event.target.value }))} placeholder="例如 Web-Local" />
+              </label>
+              <label>
+                <span>targetHost</span>
+                <input value={localServiceForm.targetHost} onChange={(event) => setLocalServiceForm((current) => ({ ...current, targetHost: event.target.value }))} required />
+              </label>
+              <label>
+                <span>targetPort</span>
+                <input value={localServiceForm.targetPort} onChange={(event) => setLocalServiceForm((current) => ({ ...current, targetPort: event.target.value }))} inputMode="numeric" required />
+              </label>
+              <label>
+                <span>备注</span>
+                <textarea value={localServiceForm.note} onChange={(event) => setLocalServiceForm((current) => ({ ...current, note: event.target.value }))} placeholder="例如 当前机器上的本地前端或数据库服务" />
+              </label>
+              <button className="btn btn-primary" type="submit"><i className="fas fa-save" /> {drawerState.serviceId ? "保存服务" : "添加服务"}</button>
+            </form>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (drawerState.kind === "create-rule") {
+      return (
+        <div className="drawer-overlay" onClick={(event) => event.target === event.currentTarget && closeDrawer()}>
+          <div className="drawer drawer-wide">
+            <div className="drawer-header">
+              <span className="drawer-title">新建发布规则</span>
+              <button className="drawer-close" type="button" onClick={closeDrawer}><i className="fas fa-times" /></button>
+            </div>
+            <div className="drawer-body">
+            <form className="drawer-form" onSubmit={createPublishRule}>
+              <label>
+                <span>本地服务</span>
+                <select value={publishForm.localServiceId} onChange={(event) => setPublishForm((current) => ({ ...current, localServiceId: event.target.value }))}>
+                  <option value="">选择本地服务</option>
+                  {localServices.map((item) => (
+                    <option key={item.id} value={item.id}>{item.name} ({item.targetHost}:{item.targetPort})</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                <span>协议</span>
+                <select value={publishForm.protocol} onChange={(event) => setPublishForm((current) => ({ ...current, protocol: event.target.value as PublishProtocol, publicPort: String(defaultPublicPortForProtocol(event.target.value as PublishProtocol, publishableTunnels.length)) }))}>
+                  {protocolList.map((item) => <option key={item} value={item}>{item.toUpperCase()}</option>)}
+                </select>
+              </label>
+              <div className="surface-banner info protocol-entry-hint">{protocolEntryHint(publishForm.protocol)}</div>
+              <label>
+                <span>云端端口</span>
+                <input value={publishForm.publicPort} onChange={(event) => setPublishForm((current) => ({ ...current, publicPort: event.target.value }))} inputMode="numeric" required />
+              </label>
+              <label>
+                <span>传输策略</span>
+                <select value={publishForm.transportPolicy} onChange={(event) => setPublishForm((current) => ({ ...current, transportPolicy: event.target.value }))}>
+                  <option value="relay_only">relay_only</option>
+                  <option value="p2p_preferred">p2p_preferred (partial)</option>
+                </select>
+              </label>
+              {publishForm.protocol === "https" ? (
+                <label>
+                  <span>Domain</span>
+                  <input value={publishForm.domain} onChange={(event) => setPublishForm((current) => ({ ...current, domain: event.target.value }))} placeholder="例如 app.example.com" required />
+                </label>
+              ) : null}
+              {publishForm.protocol === "http" || publishForm.protocol === "https" ? (
+                <label>
+                  <span>probePath</span>
+                  <input value={publishForm.probePath} onChange={(event) => setPublishForm((current) => ({ ...current, probePath: event.target.value }))} />
+                </label>
+              ) : null}
+              <div className="drawer-note">当前主路径继续按 HTTP / HTTPS / TCP / UDP / SOCKS5 走；P2P 仍按 partial / non-blocking 处理。</div>
+              <div className="surface-banner info">当前 runtime 节点：{runtimeBoundDevice ? `${runtimeBoundDevice.nodeName} (${runtimeBoundDevice.nodeId})` : runtimeStatus.nodeId ? `等待注册 ${runtimeStatus.nodeId}` : "未生成 nodeId"}</div>
+              {runtimeBindingIssue ? <div className="surface-banner danger">{runtimeBindingIssue}</div> : null}
+              <button className="btn btn-primary" type="submit" disabled={busy === "create-rule" || localServices.length === 0 || Boolean(runtimeBindingIssue)}><i className="fas fa-plus" /> {busy === "create-rule" ? "创建中..." : "创建规则"}</button>
+            </form>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (!drawerTunnel || !drawerRuleState || !drawerCloudEntry || !editForm) return null;
+    const linkedService = resolveLinkedService(drawerTunnel, localServices);
+    const quickCommand = buildQuickCommand(drawerTunnel, drawerCloudEntry.publicUrl, cloudPublicHost);
+    const probe = probeResults[drawerTunnel.id];
+
+    return (
+      <div className="drawer-overlay" onClick={(event) => event.target === event.currentTarget && closeDrawer()}>
+        <div className="drawer">
+          <div className="drawer-header">
+            <span className="drawer-title">{drawerTunnel.name}</span>
+            <button className="drawer-close" type="button" onClick={closeDrawer}><i className="fas fa-times" /></button>
+          </div>
+          <div className="drawer-body">
+          <div className="detail-stat">
+            <div className="detail-stat-row"><span><i className="fas fa-download" /> 规则总下载</span><strong>{formatBytesTotal(drawerTunnelTrafficTotals.downTotal)}</strong></div>
+            <div className="detail-stat-row"><span><i className="fas fa-upload" /> 规则总上传</span><strong>{formatBytesTotal(drawerTunnelTrafficTotals.upTotal)}</strong></div>
+            <div className="detail-stat-note">这里显示的是当前规则的真实累计流量，来自 agent 心跳上报；无规则流量时保持 0 KB。</div>
+          </div>
+
+          <div className="drawer-section">
+            <div className="section-title"><i className="fas fa-circle-info" /> 规则详情</div>
+            <div className="drawer-grid">
+              <MetricBox label="本地服务" value={linkedService?.name || `${drawerTunnel.targetHost}:${drawerTunnel.targetPort}`} />
+              <MetricBox label="协议" value={drawerTunnel.type.toUpperCase()} />
+              <MetricBox label="绑定节点" value={`${drawerTunnel.nodeId}${runtimeStatus.nodeId && drawerTunnel.nodeId === runtimeStatus.nodeId ? " / 当前 runtime" : runtimeStatus.nodeId ? ` / runtime=${runtimeStatus.nodeId}` : ""}`} />
+              <MetricBox label="运行状态" value={drawerTunnel.runtimeState || "尚无状态"} />
+              <MetricBox label="运行路径" value={drawerTunnel.runtimePath || "尚无路径"} />
+              <MetricBox label="失败原因" value={drawerTunnel.lastFailureReason || "尚无"} />
+            </div>
+            <div className="badge-row">
+              {drawerRuleState.badges.map((badge) => <span key={badge.label} className={`status-chip ${badge.tone}`}>{badge.label}</span>)}
+            </div>
+            {drawerRuleState.messages.map((item) => <div key={item.message} className={item.tone === "danger" ? "surface-banner danger" : "surface-banner info"}>{item.message}</div>)}
+            <div className="surface-banner info">下一步：{drawerRuleState.nextStep}</div>
+          </div>
+
+          <div className="drawer-section">
+            <div className="section-title"><i className="fas fa-wand-magic-sparkles" /> 快速操作</div>
+            <div className="drawer-action-grid">
+              <button className="btn" type="button" onClick={() => void copyToClipboard(drawerCloudEntry.publicLabel, "用户入口")}><i className="fas fa-copy" /> 复制入口</button>
+              <button className="btn" type="button" disabled={!supportsOpenEntry(drawerTunnel, drawerRuleState, drawerCloudEntry)} onClick={() => void openExternal(drawerCloudEntry.publicUrl, "用户入口")}><i className="fas fa-arrow-up-right-from-square" /> 打开入口</button>
+              <button className="btn" type="button" onClick={() => void copyToClipboard(quickCommand, "协议示例命令(Linux/Mac)")}><i className="fas fa-terminal" /> 复制命令</button>
+              <button className="btn" type="button" onClick={() => void copyToClipboard(buildQuickCommandWindows(drawerTunnel, cloudPublicHost), "验证命令(Windows)")}><i className="fas fa-terminal" /> 复制 Win 命令</button>
+              <button className="btn" type="button" disabled={!supportsProbe(drawerTunnel, drawerRuleState, drawerCloudEntry) || busy === drawerTunnel.id + ":probe"} onClick={() => void runTunnelProbe(drawerTunnel)}><i className="fas fa-satellite-dish" /> {busy === drawerTunnel.id + ":probe" ? "探测中..." : "执行探测"}</button>
+            </div>
+            <div className="command-box"><code>{quickCommand}</code></div>
+            <div className="command-box"><code>{buildQuickCommandWindows(drawerTunnel, cloudPublicHost)}</code></div>
+            {probe ? <div className={`status-badge ${probe.success ? "" : "warning"}`}>{probe.success ? `最近 probe 成功 · ${formatDate(probe.probedAt)}` : `最近 probe 失败 · ${formatDate(probe.probedAt)} · ${probe.error || "未知错误"}`}</div> : null}
+          </div>
+
+          <div className="drawer-section">
+            <div className="section-title"><i className="fas fa-pen-to-square" /> 编辑绑定</div>
+            <form className="drawer-form" onSubmit={handleTunnelSave}>
+              <label>
+                <span>规则名称</span>
+                <input value={editForm.name} onChange={(event) => setEditForm((current) => current ? { ...current, name: event.target.value } : current)} />
+              </label>
+              <label>
+                <span>targetHost</span>
+                <input value={editForm.targetHost} onChange={(event) => setEditForm((current) => current ? { ...current, targetHost: event.target.value } : current)} />
+              </label>
+              <label>
+                <span>targetPort</span>
+                <input value={editForm.targetPort} onChange={(event) => setEditForm((current) => current ? { ...current, targetPort: event.target.value } : current)} inputMode="numeric" />
+              </label>
+              <label>
+                <span>云端端口</span>
+                <input value={editForm.publicPort} onChange={(event) => setEditForm((current) => current ? { ...current, publicPort: event.target.value } : current)} inputMode="numeric" />
+              </label>
+              {drawerTunnel.type === "http" || drawerTunnel.type === "https" ? (
+                <label>
+                  <span>Domain</span>
+                  <input value={editForm.domain} onChange={(event) => setEditForm((current) => current ? { ...current, domain: event.target.value } : current)} />
+                </label>
+              ) : null}
+              {drawerTunnel.type === "http" || drawerTunnel.type === "https" ? (
+                <label>
+                  <span>probePath</span>
+                  <input value={editForm.probePath} onChange={(event) => setEditForm((current) => current ? { ...current, probePath: event.target.value } : current)} />
+                </label>
+              ) : null}
+              <label>
+                <span>transportPolicy</span>
+                <select value={editForm.transportPolicy} onChange={(event) => setEditForm((current) => current ? { ...current, transportPolicy: event.target.value } : current)}>
+                  <option value="relay_only">relay_only</option>
+                  <option value="p2p_preferred">p2p_preferred (partial)</option>
+                </select>
+              </label>
+              <button className="btn btn-primary" type="submit" disabled={busy === "save-rule"}><i className="fas fa-save" /> {busy === "save-rule" ? "保存中..." : "保存绑定"}</button>
+            </form>
+          </div>
+
+          <div className="drawer-section">
+            <div className="section-title"><i className="fas fa-sliders" /> 规则动作</div>
+            <label className="drawer-form single-field">
+              <span>动作备注</span>
+              <textarea value={controlNote} onChange={(event) => setControlNote(event.target.value)} placeholder="记录为什么暂停或恢复当前发布规则" />
+            </label>
+            {tunnelControlPanel ? <div className="surface-banner info">{tunnelControlPanel.headline} {tunnelControlPanel.summary}</div> : null}
+            <div className="drawer-action-grid action-grid-wide">
+              {tunnelActionOptions.map((item) => (
+                <button key={item.actionKind} className="btn" type="button" disabled={!item.available || busy === "control-action"} onClick={() => void runRuleAction(item.actionKind, drawerTunnel)}>
+                  <i className={item.actionKind === "pause_tunnel" ? "fas fa-pause" : "fas fa-play"} />
+                  {busy === "control-action" ? "处理中..." : item.label}
+                </button>
+              ))}
+              <button className="btn danger-button" type="button" disabled={busy === "delete-rule"} onClick={() => void deletePublishRule(drawerTunnel)}><i className="fas fa-trash" /> 删除规则</button>
+            </div>
+            {controlResult ? <ControlResultBlock result={controlResult} /> : null}
+          </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  function renderDashboardPage() {
+    const statusTone = syncIssue ? "warning" : "";
+    return (
+      <div className="page-panel active">
+        <div className="page-header">
+          <h1>仪表盘</h1>
+          <div><button className="btn" type="button" onClick={() => void refreshPublisherData(true, "manual")} disabled={refreshing}><i className="fas fa-sync-alt" /> {refreshing ? "刷新中..." : "刷新"}</button></div>
+        </div>
+        <div className="status-bar-card">
+          <div><span className={`status-dot ${statusTone}`} /> 云端: {cloudEndpointDisplayName}</div>
+          <div><i className="fas fa-server" /> {currentDevice?.nodeName || "当前设备未绑定"}</div>
+          <div style={{ marginLeft: "auto" }}><i className={`fas ${syncIssue ? "fa-exclamation-triangle" : "fa-check-circle"}`} style={{ color: syncIssue ? "#e68a00" : "#1fbb5e" }} /> {syncIssue ? "最近自动刷新失败" : "代理运行时正常"}</div>
+        </div>
+        <div className="cards-grid">
+          <div className="stat-card"><div className="stat-title"><i className="fas fa-database" /> 本地服务</div><div className="stat-number">{localServices.length}</div><div>{localServices.length > 0 ? "已录入本机服务" : "尚未录入"}</div></div>
+          <div className="stat-card"><div className="stat-title"><i className="fas fa-share-alt" /> 已发布规则</div><div className="stat-number">{publishableTunnels.length}</div><div>{activeRulesCount} 活跃 · {Math.max(0, publishableTunnels.length - activeRulesCount)} 非活跃</div></div>
+          <div className="stat-card"><div className="stat-title"><i className="fas fa-exclamation-triangle" /> 需关注</div><div className="stat-number">{attentionCount}</div><div>{diagnosticsItems[0]?.label || "当前没有阻塞项"}</div></div>
+          <div className="stat-card"><div className="stat-title"><i className="fas fa-chart-line" /> 总流量</div><div className="stat-number">{totalTrafficLabel}</div><div>本软件隧道总流量</div></div>
+        </div>
+
+        {publishableTunnels.length > 0 ? (
+          <div className="section-title" style={{ marginBottom: 8 }}><i className="fas fa-sitemap" /> 隧道预览</div>
+        ) : null}
+        {publishableTunnels.length > 0 ? (
+          <div className="table-wrapper">
+            <table>
+              <thead><tr><th>规则名称</th><th>协议</th><th>云端入口</th><th>状态</th><th>速率</th><th>累计流量</th></tr></thead>
+              <tbody>
+                {publishableTunnels.map((tunnel) => {
+                  const state = evaluateRuleState(tunnel);
+                  const entry = deriveCloudEntry(tunnel, cloudPublicHost);
+                  const traffic = localTrafficByTunnel.get(tunnel.id);
+                  const rate = tunnelRates.get(tunnel.id);
+                  return (
+                    <tr key={tunnel.id}>
+                      <td>{tunnel.name}</td>
+                      <td>{tunnel.type.toUpperCase()}</td>
+                      <td>{entry.publicLabel}</td>
+                      <td><span className={`status-badge ${state.attention ? "warning" : ""}`}>{tunnel.status === "active" && !state.attention ? "Active" : tunnel.status === "paused" ? "Paused" : state.attention ? "Pending" : tunnel.status}</span></td>
+                      <td>{rate ? `↓${formatRate(rate.downRate)} ↑${formatRate(rate.upRate)}` : "0 KB/s"}</td>
+                      <td>{traffic ? formatBytesTotal(traffic.downBytes + traffic.upBytes) : "0 KB"}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  function renderServicesPage() {
+    const linkedTargets = new Set(publishableTunnels.map((item) => `${item.targetHost}:${item.targetPort}`));
+    return (
+      <div className="page-panel active">
+        <div className="page-header"><h1>本地服务</h1><div><button className="btn btn-primary" type="button" onClick={() => openAddServiceDrawer(null)}><i className="fas fa-plus" /> 添加服务</button></div></div>
+        <div className="table-wrapper">
+          <table>
+            <thead><tr><th>服务名称</th><th>目标地址</th><th>状态</th><th>备注</th><th>操作</th></tr></thead>
+            <tbody>
+              {localServices.length === 0 ? <tr><td colSpan={5}>当前还没有本地服务</td></tr> : localServices.map((item) => (
+                <tr key={item.id}>
+                  <td>{item.name}</td>
+                  <td>{item.targetHost}:{item.targetPort}</td>
+                  <td><span className={`status-badge ${linkedTargets.has(`${item.targetHost}:${item.targetPort}`) ? "" : "warning"}`}>{linkedTargets.has(`${item.targetHost}:${item.targetPort}`) ? "已发布" : "未发布"}</span></td>
+                  <td>{item.note || "暂无备注"}</td>
+                  <td className="action-icons"><i className="fas fa-edit" onClick={() => openAddServiceDrawer(item.id)} /><i className="fas fa-trash" onClick={() => deleteLocalService(item.id)} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  function renderPublishPage() {
+    return (
+      <div className="page-panel active">
+        <div className="page-header"><h1>发布规则</h1><div><button className="btn btn-primary" type="button" onClick={openCreateRuleDrawer}><i className="fas fa-plus" /> 新建规则</button></div></div>
+        <div className="surface-banner info">当前 runtime 节点：{runtimeBoundDevice ? `${runtimeBoundDevice.nodeName} (${runtimeBoundDevice.nodeId})` : runtimeStatus.nodeId ? `等待注册 ${runtimeStatus.nodeId}` : "未生成 nodeId"}</div>
+        {runtimeBindingIssue ? <div className="surface-banner danger">{runtimeBindingIssue}</div> : null}
+        <div className="table-wrapper">
+          <table>
+            <thead><tr><th>本地服务</th><th>协议/入口</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody>
+              {publishableTunnels.length === 0 ? <tr><td colSpan={4}>当前还没有发布规则</td></tr> : publishableTunnels.map((item) => {
+                const state = evaluateRuleState(item);
+                const entry = deriveCloudEntry(item, cloudPublicHost);
+                const service = resolveLinkedService(item, localServices);
+                return (
+                  <tr key={item.id}>
+                    <td>{service?.name || `${item.targetHost}:${item.targetPort}`}</td>
+                    <td>{item.type.toUpperCase()} · {entry.publicLabel}</td>
+                    <td><span className={`status-badge ${state.attention ? "warning" : ""}`}>{item.status === "active" && !state.attention ? "Active" : item.status === "paused" ? "Paused" : state.attention ? "Pending" : item.status}</span></td>
+                    <td className="action-icons">
+                      <i className="fas fa-chart-bar detail-trigger" onClick={() => setDrawerState({ kind: "rule", tunnelId: item.id })} />
+                      <i className={item.status === "active" ? "fas fa-pause" : "fas fa-play"} onClick={() => void executeQuickToggle(item)} />
+                      <i className="fas fa-trash" onClick={() => void deletePublishRule(item)} />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  function renderDiagnosticsPage() {
+    return (
+      <div className="page-panel active">
+        <div className="page-header"><h1>诊断中心</h1><div><button className="btn" type="button"><i className="fas fa-download" /> 导出诊断包</button></div></div>
+        <div className="diagnostics-panel">
+          {diagnosticsItems.length === 0 ? (
+            <div>当前没有需要关注的问题。</div>
+          ) : diagnosticsItems.map((item) => (
+            <div key={item.id} className="diagnostic-row">
+              <i className="fas fa-exclamation-triangle" style={{ color: "#e68a00" }} />
+              <div>
+                <strong>{item.label}</strong>
+                <div>{item.detail}</div>
+                <div className="weak-note">下一步：{item.nextStep}</div>
+              </div>
+            </div>
+          ))}
+          <div className="weak-note">全局 next-step：{globalNextStep}</div>
+          <div className="weak-note">日志目录：{desktopHostPaths.logDir}</div>
+        </div>
+      </div>
+    );
+  }
+
+  function renderSettingsPage() {
+    return (
+      <div className="page-panel active">
+        <div className="page-header"><h1>设置</h1></div>
+        <div className="settings-panel">
+          <div className="settings-section-label">基本</div>
+          <div className="settings-row"><span>云中转端</span><span>{cloudEndpointDisplayName}</span></div>
+          <div className="settings-row"><span>账号</span><span>{currentUser?.email || "未登录"}</span></div>
+          <div className="settings-row"><span>当前设备</span><span>{currentDevice?.nodeName || "未绑定"}</span></div>
+
+          <div className="settings-section-label">行为</div>
+          <div className="settings-row">
+            <span>关闭行为</span>
+            <select value={appConfig.closeAction || "ask"} onChange={async (event) => {
+              const val = event.target.value as "ask" | "tray" | "exit";
+              const newConfig = { ...appConfig, closeAction: val };
+              setAppConfig(newConfig);
+              try { await saveAppConfig(newConfig); } catch { /* ignore */ }
+            }}>
+              <option value="ask">每次询问</option>
+              <option value="tray">最小化到托盘</option>
+              <option value="exit">直接退出</option>
+            </select>
+          </div>
+          <div className="settings-row">
+            <span>静默启动</span>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <input type="checkbox" checked={appConfig.silentStart || false} onChange={async (event) => {
+                const newConfig = { ...appConfig, silentStart: event.target.checked };
+                setAppConfig(newConfig);
+                try { await saveAppConfig(newConfig); } catch { /* ignore */ }
+              }} />
+              <span style={{ fontSize: 12, color: "#5a6e80" }}>启动时最小化到托盘</span>
+            </label>
+          </div>
+          <div className="settings-row">
+            <span>开机启动</span>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <input type="checkbox" checked={appConfig.autoStart || false} onChange={async (event) => {
+                const val = event.target.checked;
+                try {
+                  await setAutoStart(val);
+                  const newConfig = { ...appConfig, autoStart: val };
+                  setAppConfig(newConfig);
+                  await saveAppConfig(newConfig);
+                } catch (e) { setError(e instanceof Error ? e.message : "设置失败"); }
+              }} />
+              <span style={{ fontSize: 12, color: "#5a6e80" }}>开机时自动运行</span>
+            </label>
+          </div>
+
+          {loginProfiles && loginProfiles.profiles.length > 0 ? (
+            <>
+              <div className="settings-section-label">登录历史</div>
+              {loginProfiles.profiles.map((p) => (
+                <div key={p.email} className="settings-row">
+                  <span>{p.email}{p.autoLogin ? " (自动登录)" : ""}</span>
+                  <button className="btn btn-sm" type="button" onClick={async () => {
+                    try { await deleteLoginProfile(p.email); const updated = await readLoginProfiles(); setLoginProfiles(updated); } catch (e) { setError(e instanceof Error ? e.message : "删除失败"); }
+                  }}>移除</button>
+                </div>
+              ))}
+            </>
+          ) : null}
+
+          <div className="settings-section-label">运行时</div>
+          <div className="settings-row"><span>Runtime 状态</span><span>{runtimeReady ? "运行中" : runtimeStatus.running ? "已启动但未就绪" : "未运行"}</span></div>
+          <div className="settings-row"><span>Runtime Node ID</span><span>{runtimeStatus.nodeId || "未生成"}</span></div>
+          <div className="settings-row"><span>Relay TCP</span><span>{runtimeStatus.relayTcpUrl || "未配置"}</span></div>
+          <div className="settings-row"><span>配置目录</span><span>{desktopHostPaths.configDir}</span></div>
+          <div className="settings-row"><span>日志目录</span><span>{desktopHostPaths.logDir}</span></div>
+
+          {currentUser?.role === "admin" ? (
+            <>
+              <div className="settings-section-label">管理</div>
+              <div className="settings-row"><span>服务端指标</span><span>{serverMetrics ? `${serverMetrics.onlineNodes}/${serverMetrics.registeredNodes} 节点在线` : "未读取"}</span></div>
+              {serverMetrics ? <div className="settings-row"><span>已配置隧道</span><span>{serverMetrics.configuredTunnels}</span></div> : null}
+            </>
+          ) : null}
+          {runtimeStatus.lastError ? <div className="surface-banner danger">{runtimeStatus.lastError}</div> : null}
+          <div className="settings-actions">
+            <button className="btn" type="button" onClick={() => void startEmbeddedRuntime(cloudEndpointLabel, true)} disabled={!connectionReady || busy === "runtime-start"}>重新启动 Runtime</button>
+            <button className="btn" type="button" onClick={() => void openRuntimeLog("stdout")} disabled={!runtimeStatus.stdoutLogPath}>打开 stdout 日志</button>
+            <button className="btn" type="button" onClick={() => void openRuntimeLog("stderr")} disabled={!runtimeStatus.stderrLogPath}>打开 stderr 日志</button>
+            <button className="btn" type="button" onClick={() => void stopRuntime().then(setRuntimeStatus).catch((runtimeError) => setError(runtimeError instanceof Error ? runtimeError.message : "停止运行时失败"))} disabled={!runtimeStatus.running}>停止 Runtime</button>
+          </div>
+          <div className="settings-actions" style={{ marginTop: 12, borderTop: "1px solid rgba(0,0,0,0.06)", paddingTop: 12 }}>
+            <button className="btn btn-danger" type="button" onClick={() => void handleLogout()}>退出当前账号</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  function renderBootstrapShell(title: string, body: string, content?: ReactNode, danger = false) {
+    return (
+      <Shell bootstrap>
+        <div className="window app-surface">
+          {toastState && toastState.phase !== "gone" ? (
+            <div
+              className={`toast-bubble ${toastState.tone} ${toastState.phase === "fade" ? "toast-fading" : ""}`}
+              onMouseEnter={handleToastMouseEnter}
+              onMouseLeave={handleToastMouseLeave}
+            >
+              <i className={toastState.tone === "danger" ? "fas fa-exclamation-circle" : "fas fa-info-circle"} />
+              {toastState.text}
+            </div>
+          ) : null}
+          <div className="title-bar" onMouseDown={handleWindowDrag} onDoubleClick={handleWindowToggleMaximize}>
+            <i className="fas fa-tower-broadcast app-icon" />
+            <span className="app-title">驻阡陌</span>            <div className="window-controls">
+              <button type="button" onClick={handleWindowMinimize}>—</button>
+              <button type="button" onClick={handleWindowToggleMaximize}>☐</button>
+              <button type="button" className="close" onClick={handleWindowClose}>✕</button>
+            </div>
+          </div>
+          <div className="bootstrap-content">
+            <div className="bootstrap-panel-shell">
+              <SurfaceCard title={title} body={body} danger={danger}>
+                {content}
+              </SurfaceCard>
+            </div>
+          </div>
+          {closeDialogOpen ? (
+            <div className="modal-overlay" onClick={(e) => e.target === e.currentTarget && setCloseDialogOpen(false)}>
+              <div className="modal-dialog">
+                <h3>关闭确认</h3>
+                <p>您希望关闭时如何处理？</p>
+                <CloseDialogChoice onClick={handleCloseDialogChoice} onCancel={() => setCloseDialogOpen(false)} />
+              </div>
+            </div>
+          ) : null}
+          {deleteConfirmTarget ? (
+            <div className="modal-overlay" onClick={(e) => e.target === e.currentTarget && setDeleteConfirmTarget(null)}>
+              <div className="modal-dialog">
+                <h3>确认删除</h3>
+                <p>确定删除账号 {deleteConfirmTarget} 的登录记录？</p>
+                <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                  <button className="btn" type="button" onClick={() => setDeleteConfirmTarget(null)}>取消</button>
+                  <button className="btn btn-danger" type="button" onClick={async () => {
+                    const email = deleteConfirmTarget;
+                    setDeleteConfirmTarget(null);
+                    try {
+                      await deleteLoginProfile(email);
+                      const updated = await readLoginProfiles();
+                      setLoginProfiles(updated);
+                      if (loginForm.email === email) {
+                        setLoginForm((current) => ({ ...current, email: updated?.profiles[0]?.email || "", password: "" }));
+                        setSavePassword(false);
+                        setAutoLogin(false);
+                      }
+                      if (!updated?.profiles.length) setProfileListOpen(false);
+                    } catch (err) { setError(err instanceof Error ? err.message : "删除失败"); }
+                  }}>删除</button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </Shell>
+    );
+  }
+
+  function renderCurrentPage() {
+    switch (currentRoute.key) {
+      case "services":
+        return renderServicesPage();
+      case "publish":
+        return renderPublishPage();
+      case "diagnostics":
+        return renderDiagnosticsPage();
+      case "settings":
+        return renderSettingsPage();
+      default:
+        return renderDashboardPage();
+    }
+  }
+
+  if (bootstrapRequired === null) {
+    return renderBootstrapShell("初始化中", error || "正在读取账号与设备状态…", undefined, Boolean(error));
+  }
+
+  if (bootstrapRequired) {
+    return renderBootstrapShell("需要初始化", "请先通过管理面完成初始化配置。", undefined, true);
+  }
+
+  if (!connectionReady) {
+    const isCustomPreset = selectedRelayPresetId === "custom";
+    return renderBootstrapShell(
+      "选择云中转端",
+      "选择或填写云端中转节点后连接。",
+      <>
+        <div className="surface-form">
+          <label>
+            <span>云中转端</span>
+            <select value={selectedRelayPresetId} onChange={(event) => {
+              const preset = relayEndpointPresets.find((item) => item.id === event.target.value) || relayEndpointPresets[0];
+              setSelectedRelayPresetId(preset.id);
+              setApiDraft(preset.apiBaseUrl);
+              setCloudPublicHost(preset.publicHost);
+            }}>
+              {relayEndpointPresets.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+            </select>
+          </label>
+          {isCustomPreset ? (
+            <>
+              <label>
+                <span>API 地址</span>
+                <input placeholder="http://主机:端口" value={apiDraft} onChange={(event) => setApiDraft(event.target.value)} />
+              </label>
+              <label>
+                <span>公网地址</span>
+                <input placeholder="IP 或域名" value={cloudPublicHost} onChange={(event) => setCloudPublicHost(event.target.value)} />
+              </label>
+            </>
+          ) : null}
+          <button className="btn btn-primary" type="button" onClick={() => void validateCloudConnection()} disabled={busy === "connect-cloud"}><i className="fas fa-link" /> {busy === "connect-cloud" ? "连接中..." : "连接并继续"}</button>
+        </div>
+      </>,
+    );
+  }
+
+  if (!currentUser) {
+    return renderBootstrapShell(
+      "登录",
+      "登录您的账号以开始使用。",
+      <>
+        <form className="surface-form" onSubmit={handleLogin}>
+          <label>
+            <span>邮箱</span>
+            {loginProfiles && loginProfiles.profiles.length > 0 ? (
+              <div className="profile-selector">
+                <div className="profile-input-wrap">
+                  <input value={loginForm.email} onChange={(event) => setLoginForm((current) => ({ ...current, email: event.target.value }))} required onFocus={() => setProfileListOpen(false)} />
+                  <button type="button" className="profile-arrow-btn" onClick={() => setProfileListOpen(!profileListOpen)}>
+                    <i className={`fas fa-chevron-${profileListOpen ? "up" : "down"}`} />
+                  </button>
+                </div>
+                {profileListOpen ? (
+                  <div className="profile-dropdown">
+                    {loginProfiles.profiles.map((p) => (
+                      <div key={p.email} className={`profile-row${loginForm.email === p.email ? " selected" : ""}`} onClick={async () => {
+                        setLoginForm((current) => ({ ...current, email: p.email }));
+                        if (desktopTransport) {
+                          try {
+                            const pw = await decryptLoginPassword(p.email);
+                            if (pw) {
+                              setLoginForm((current) => ({ ...current, password: pw }));
+                              setSavePassword(true);
+                            } else {
+                              setLoginForm((current) => ({ ...current, password: "" }));
+                              setSavePassword(false);
+                            }
+                            setAutoLogin(p.autoLogin);
+                          } catch {
+                            setLoginForm((current) => ({ ...current, password: "" }));
+                            setSavePassword(false);
+                            setAutoLogin(false);
+                          }
+                        }
+                        setProfileListOpen(false);
+                      }}>
+                        <span className="profile-email">{p.email}</span>
+                        <button type="button" className="profile-delete-btn" onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteConfirmTarget(p.email);
+                        }}><i className="fas fa-trash-alt" /></button>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <input value={loginForm.email} onChange={(event) => setLoginForm((current) => ({ ...current, email: event.target.value }))} required />
+            )}
+          </label>
+          <label>
+            <span>密码</span>
+            <input type="password" value={loginForm.password} onChange={(event) => setLoginForm((current) => ({ ...current, password: event.target.value }))} required />
+          </label>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+            <input type="checkbox" checked={savePassword} onChange={(event) => {
+              if (autoLogin && !event.target.checked) return; // can't uncheck when autoLogin is on
+              setSavePassword(event.target.checked);
+            }} disabled={autoLogin} />
+            <span style={{ fontSize: 13 }}>保存密码{autoLogin ? "（自动登录需要）" : ""}</span>
+          </label>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+            <input type="checkbox" checked={autoLogin} onChange={(event) => {
+              const val = event.target.checked;
+              setAutoLogin(val);
+              if (val) setSavePassword(true); // auto-login requires saved password
+            }} />
+            <span style={{ fontSize: 13 }}>自动登录</span>
+          </label>
+          <button className="btn btn-primary" type="submit" disabled={busy === "login"}><i className="fas fa-right-to-bracket" /> {busy === "login" ? "登录中..." : "进入发布器"}</button>
+        </form>
+      </>,
+    );
+  }
+
+  return (
+    <Shell>
+      <div className="window app-surface">
+        {toastState && toastState.phase !== "gone" ? (
+          <div
+            className={`toast-bubble ${toastState.tone} ${toastState.phase === "fade" ? "toast-fading" : ""}`}
+            onMouseEnter={handleToastMouseEnter}
+            onMouseLeave={handleToastMouseLeave}
+          >
+            <i className={toastState.tone === "danger" ? "fas fa-exclamation-circle" : "fas fa-info-circle"} />
+            {toastState.text}
+          </div>
+        ) : null}
+        {renderDrawer()}
+        <div className="title-bar" onMouseDown={handleWindowDrag} onDoubleClick={handleWindowToggleMaximize}>
+          <i className="fas fa-shield-alt app-icon" />
+          <span className="app-title">驻阡陌</span>
+          <div className="window-controls">
+            <button type="button" onClick={handleWindowMinimize}>—</button>
+            <button type="button" onClick={handleWindowToggleMaximize}>☐</button>
+            <button type="button" className="close" onClick={handleWindowClose}>✕</button>
+          </div>
+        </div>
+
+        <div className="app-main">
+          <div className="nav-sidebar">
+            <div className="nav-header">
+              <div className="device-badge">
+                <i className="fas fa-server device-icon" />
+                <div className="device-info">{currentDevice?.nodeName || "当前设备未绑定"}<small>{currentDevice ? `已绑定 · ${currentDevice.status}` : "未绑定 · 待配置"}</small></div>
+              </div>
+            </div>
+
+            <div className="nav-menu">
+              {publisherRoutes.map((route) => (
+                <NavLink key={route.key} to={route.path} className={({ isActive }) => isActive ? "nav-item active" : "nav-item"}>
+                  <i className={route.icon} /> {route.label}
+                </NavLink>
+              ))}
+            </div>
+
+            <div className="sys-res-card">
+              <div className="sys-title"><i className="fas fa-chart-bar" /> 当前软件资源</div>
+              <div className="resource-item">
+                <div className="res-header"><span>CPU</span><span>{appUsage.cpuPercent != null ? `${Math.round(appUsage.cpuPercent)}%` : "--"}</span></div>
+                <div className="progress-bar"><div className="progress-fill" style={{ width: `${Math.min(100, Math.max(0, Math.round(appUsage.cpuPercent || 0)))}%` }} /></div>
+              </div>
+              <div className="resource-item">
+                <div className="res-header"><span>内存</span><span>{appUsage.memoryMb != null ? `${Math.round(appUsage.memoryMb)} MB` : "--"}</span></div>
+                <div className="progress-bar"><div className="progress-fill" style={{ width: `${Math.min(100, Math.max(6, Math.round((appUsage.memoryMb || 0) / 4)))}%` }} /></div>
+              </div>
+            </div>
+
+            <div className="nav-footer">
+              <div className="user-profile">
+                <div className="user-avatar">{userInitial}</div>
+                <div className="user-details">
+                  <div className="user-name">{currentUser.email}</div>
+                  <div className="user-role">设备管理员</div>
+                </div>
+              </div>
+              <div className="version-tag">
+                <span>v0.1.0</span>
+                <span><i className="fas fa-circle" style={{ color: syncIssue ? "#e68a00" : "#1fbb5e", fontSize: 8 }} /> {syncIssue ? "异常" : "在线"}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="content-area">
+            <div className="content-scroll-area">{renderCurrentPage()}</div>
+            <div className="footer-status">
+              <i className="fas fa-circle" style={{ color: syncIssue ? "#e68a00" : "#1fbb5e" }} />
+              {syncIssue ? `请求异常 · ${syncIssue}` : `在线 · ${currentRouteLabel}`}
+              <span style={{ marginLeft: 20 }}><i className="fas fa-arrow-down" /> {downRateLabel} <i className="fas fa-arrow-up" style={{ marginLeft: 16 }} /> {upRateLabel}</span>
+              <span style={{ marginLeft: "auto" }}>上次同步: {lastRefreshAt ? formatDate(lastRefreshAt) : "尚无"}</span>
+            </div>
+          </div>
+        </div>
+        {closeDialogOpen ? (
+          <div className="modal-overlay" onClick={(e) => e.target === e.currentTarget && setCloseDialogOpen(false)}>
+            <div className="modal-dialog">
+              <h3>关闭确认</h3>
+              <p>您希望关闭时如何处理？</p>
+              <CloseDialogChoice onClick={handleCloseDialogChoice} />
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </Shell>
+  );
+}
+
+function Shell({ children, bootstrap = false }: { children: ReactNode; bootstrap?: boolean }) {
+  return <div className={bootstrap ? "window-shell bootstrap-shell" : "window-shell"}>{children}</div>;
+}
+
+function SurfaceCard({ title, body, danger = false, children }: { title: string; body: string; danger?: boolean; children?: ReactNode }) {
+  return (
+    <div className="surface-card">
+      <p className="surface-eyebrow">驻阡陌</p>
+      <h1>{title}</h1>
+      <p className={`surface-copy ${danger ? "surface-copy-danger" : ""}`}>{body}</p>
+      {children}
+    </div>
+  );
+}
+
+function MetricBox({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="metric-box">
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
+function CloseDialogChoice({ onClick, onCancel }: { onClick: (action: "tray" | "exit", dontAskAgain: boolean) => void; onCancel: () => void }) {
+  const [dontAsk, setDontAsk] = useState(false);
+  return (
+    <div className="close-dialog-actions">
+      <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", marginBottom: 12 }}>
+        <input type="checkbox" checked={dontAsk} onChange={(e) => setDontAsk(e.target.checked)} />
+        <span style={{ fontSize: 13 }}>以后不再询问</span>
+      </label>
+      <div style={{ display: "flex", gap: 8 }}>
+        <button className="btn btn-primary" type="button" onClick={() => onClick("tray", dontAsk)}>最小化到托盘</button>
+        <button className="btn" type="button" onClick={() => onClick("exit", dontAsk)}>退出程序</button>
+        <button className="btn" type="button" onClick={onCancel} style={{ marginLeft: "auto" }}>取消</button>
+      </div>
+    </div>
+  );
+}
+
+function findRouteMeta(pathname: string) {
+  return publisherRoutes.find((item) => item.path === pathname) || publisherRoutes[0];
+}
+
+function resolveLinkedService(tunnel: TunnelSpec, services: LocalServiceDraft[]) {
+  return services.find((item) => item.targetHost === tunnel.targetHost && Number(item.targetPort) === tunnel.targetPort) || null;
+}
+
+function supportsOpenEntry(tunnel: TunnelSpec, state: ReturnType<typeof evaluateRuleState>, entry: CloudEntry) {
+  return (tunnel.type === "http" || tunnel.type === "https") && state.entryUsable && Boolean(entry.publicUrl);
+}
+
+function supportsProbe(tunnel: TunnelSpec, state: ReturnType<typeof evaluateRuleState>, entry: CloudEntry) {
+  return (tunnel.type === "http" || tunnel.type === "https") && state.entryUsable && Boolean(entry.publicUrl);
+}
+
+function formatRate(bytesPerSecond: number) {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return "0 KB/s";
+  if (bytesPerSecond >= 1024 * 1024) return `${(bytesPerSecond / 1024 / 1024).toFixed(2)} MB/s`;
+  return `${Math.max(bytesPerSecond / 1024, 0).toFixed(2)} KB/s`;
+}
+
+function formatBytesTotal(bytes?: number | null) {
+  if (bytes == null || bytes <= 0) return "0 KB";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(2)} MB`;
+  return `${Math.max(bytes / 1024, 0).toFixed(2)} KB`;
+}
+
+function metricNumber(value: string | undefined) {
+  const parsed = Number(value || 0);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function sumTunnelTrafficMetrics(metrics: Record<string, string> | undefined, tunnels: TunnelSpec[]) {
+  if (!metrics || tunnels.length === 0) {
+    return { downTotal: 0, upTotal: 0 };
+  }
+  let matchedPerTunnel = false;
+  let downTotal = 0;
+  let upTotal = 0;
+  for (const tunnel of tunnels) {
+    const downKey = `traffic:down:${tunnel.id}`;
+    const upKey = `traffic:up:${tunnel.id}`;
+    const hasDown = Object.prototype.hasOwnProperty.call(metrics, downKey);
+    const hasUp = Object.prototype.hasOwnProperty.call(metrics, upKey);
+    if (hasDown || hasUp) {
+      matchedPerTunnel = true;
+    }
+    downTotal += metricNumber(metrics[downKey]);
+    upTotal += metricNumber(metrics[upKey]);
+  }
+  if (matchedPerTunnel) {
+    return { downTotal, upTotal };
+  }
+  const fallbackDown = metricNumber(metrics["traffic:down_total"]);
+  const fallbackUp = metricNumber(metrics["traffic:up_total"]);
+  if (fallbackDown > 0 || fallbackUp > 0) {
+    return { downTotal: fallbackDown, upTotal: fallbackUp };
+  }
+  const trafficKeys = Object.keys(metrics).filter((k) => k.startsWith("traffic:"));
+  for (const key of trafficKeys) {
+    const val = metricNumber(metrics[key]);
+    if (val > 0) {
+      if (key.startsWith("traffic:down:")) {
+        downTotal += val;
+      } else if (key.startsWith("traffic:up:")) {
+        upTotal += val;
+      }
+    }
+  }
+  if (downTotal > 0 || upTotal > 0) {
+    return { downTotal, upTotal };
+  }
+  return { downTotal: 0, upTotal: 0 };
+}

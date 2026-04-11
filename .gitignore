@@ -1,0 +1,12 @@
+bin/
+dist/
+node_modules/
+.DS_Store
+.env
+.env.local
+coverage/
+tmp/
+.gocache/
+*.tsbuildinfo
+/relay-https
+.claude/
