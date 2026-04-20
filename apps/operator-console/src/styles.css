@@ -1,0 +1,116 @@
+@import "../../../packages/desktop-core/src/styles.css";
+
+.focus-grid {
+  margin-bottom: 16px;
+}
+
+.filter-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.filter-strip label {
+  display: grid;
+  gap: 8px;
+}
+
+.filter-strip select {
+  border-radius: 14px;
+  border: 1px solid rgba(17, 34, 56, 0.14);
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.9);
+}
+
+.attention-item {
+  border: 1px solid rgba(153, 55, 36, 0.24);
+  background: rgba(255, 228, 223, 0.78);
+}
+
+.detail-column {
+  display: grid;
+  gap: 16px;
+}
+
+.edit-form {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 18px;
+  background: rgba(17, 34, 56, 0.05);
+}
+
+.edit-form label {
+  display: grid;
+  gap: 8px;
+}
+
+.edit-form input,
+.edit-form select {
+  border-radius: 14px;
+  border: 1px solid rgba(17, 34, 56, 0.14);
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.9);
+}
+
+.weak-note {
+  color: #65768c;
+  line-height: 1.6;
+}
+
+.preflight-panel {
+  display: grid;
+  gap: 14px;
+}
+
+.check-list {
+  display: grid;
+  gap: 12px;
+}
+
+.check-item {
+  padding: 14px;
+  border-radius: 16px;
+  background: rgba(17, 34, 56, 0.05);
+}
+
+.check-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.control-note-field {
+  display: grid;
+  gap: 8px;
+}
+
+.control-note-field textarea {
+  min-height: 88px;
+  resize: vertical;
+  border-radius: 14px;
+  border: 1px solid rgba(17, 34, 56, 0.14);
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.9);
+  font: inherit;
+}
+
+.control-result-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 18px;
+  background: rgba(17, 34, 56, 0.05);
+}
+
+.compact-check-list {
+  gap: 10px;
+}
+
+.wrap-actions {
+  display: flex;
+  flex-wrap: wrap;
+}

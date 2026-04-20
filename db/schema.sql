@@ -4,6 +4,7 @@ create table if not exists users (
     display_name text not null,
     password_hash text not null,
     role text not null default 'admin',
+    disabled boolean not null default false,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now()
 );
@@ -92,3 +93,37 @@ create table if not exists audit_logs (
     created_at timestamptz not null default now()
 );
 
+
+create table if not exists web_sessions (
+    id text primary key,
+    user_id text not null references users(id) on delete cascade,
+    refresh_token_hash text not null,
+    refresh_expires_at timestamptz not null,
+    remote_addr text,
+    user_agent text,
+    created_at timestamptz not null default now(),
+    last_seen_at timestamptz not null default now(),
+    last_refreshed_at timestamptz not null default now(),
+    revoked_at timestamptz
+);
+
+create index if not exists idx_web_sessions_user_id on web_sessions(user_id);
+
+create table if not exists user_certificates (
+    id text primary key,
+    user_id text not null references users(id) on delete cascade,
+    domain text not null,
+    cert_pem text not null,
+    key_pem text not null,
+    expires_at timestamptz,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now()
+);
+
+create unique index if not exists idx_user_certs_user_domain on user_certificates(user_id, domain);
+
+create table if not exists system_settings (
+    key text primary key,
+    value text not null,
+    updated_at timestamptz not null default now()
+);
